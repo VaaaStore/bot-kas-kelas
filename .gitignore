@@ -1,0 +1,7 @@
+.env
+auth/
+kas.db
+kas.db-journal
+kas.db-wal
+node_modules/
+kas-backup-*.db

@@ -1,0 +1,23 @@
+{
+  "name": "bot-kas",
+  "version": "1.0.0",
+  "description": "Bot WhatsApp Kas Kelas",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "selftest": "node index.js --selftest"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.1.1",
+    "better-sqlite3": "^12.11.1",
+    "dotenv": "^16.4.7",
+    "moment-timezone": "^0.5.46",
+    "node-cron": "^3.0.3",
+    "pino": "^9.5.0",
+    "qrcode": "^1.5.4"
+  }
+}
