@@ -4,9 +4,11 @@
 // 3. Pengirim bertipe @lid diterjemahkan ke nomor telepon lewat participantAlt / lidMapping Baileys.
 // 4. Saldo dihitung dari pokok (unit x KAS_PER_HARI); kode unik hanya penanda pembayaran.
 // 5. Kolom grup.ditambuh_at (typo lama) dipertahankan supaya kas.db lama tetap kompatibel.
+// 6. Rate limit 30 detik per perintah per anggota (admin exempt), persistent di database.
+// 7. Perintah .qris dan .cek hanya boleh dijalankan pemilik nomor anggota atau admin.
 
 import 'dotenv/config';
-import { unlinkSync } from 'node:fs';
+import { unlinkSync, writeFileSync } from 'node:fs';
 import pino from 'pino';
 import moment from 'moment-timezone';
 import cron from 'node-cron';
@@ -47,7 +49,6 @@ function validateQRIS(str) {
         return crc16(str.slice(0, -4)) === str.slice(-4).toUpperCase();
     } catch { return false; }
 }
-// Ubah QRIS statis jadi dinamis: tag 01 -> 12, sisipkan tag 54 (nominal) sebelum tag 58, hitung ulang CRC.
 function buatStringQrisDinamis(staticStr, nominal) {
     if (!Number.isInteger(nominal) || nominal <= 0) throw new Error('Nominal tidak valid');
     const items = parseTLV(staticStr).filter(t => t.tag !== '63' && t.tag !== '54');
@@ -63,6 +64,7 @@ function buatStringQrisDinamis(staticStr, nominal) {
     const body = out.map(t => tlv(t.tag, t.val)).join('') + '6304';
     return body + crc16(body);
 }
+
 
 // ============================== KONFIGURASI ==============================
 if (SELFTEST) {
