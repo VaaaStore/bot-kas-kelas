@@ -3,5 +3,7 @@ auth/
 kas.db
 kas.db-journal
 kas.db-wal
+kas.db-shm
 node_modules/
 kas-backup-*.db
+*.log
