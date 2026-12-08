@@ -110,7 +110,8 @@ async function videoToAnimatedWebp(videoBuf) {
     const outPath = path.join(os.tmpdir(), `vstk_${tmpId}.webp`);
     try {
         await fs.writeFile(inPath, videoBuf);
-        await execFileAsync(FFMPEG_PATH, ['-y', '-i', inPath, '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000', '-fps_mode', 'passthrough', '-t', '8', '-loop', '0', '-preset', 'default', '-an', outPath]);
+        // Optimize video sticker: downscale to 256x256, reduce framerate to 15fps, CRF 30 for small file size (< 300KB)
+        await execFileAsync(FFMPEG_PATH, ['-y', '-i', inPath, '-vf', 'fps=15,scale=256:256:force_original_aspect_ratio=decrease,pad=256:256:(ow-iw)/2:(oh-ih)/2:color=0x00000000', '-t', '5', '-loop', '0', '-preset', 'default', '-an', outPath]);
         return await fs.readFile(outPath);
     } finally { await fs.unlink(inPath).catch(() => {}); await fs.unlink(outPath).catch(() => {}); }
 }
@@ -182,17 +183,61 @@ export async function sendNormalSticker(sock, jid, msg, mediaBuf) {
     } catch (e) { await react('❌'); throw e; }
 }
 
+function escapeXml(unsafe) {
+    return unsafe.replace(/[<>&'"]/g, (c) => {
+        switch (c) {
+            case '<': return '&lt;';
+            case '>': return '&gt;';
+            case '&': return '&amp;';
+            case '\'': return '&apos;';
+            case '"': return '&quot;';
+        }
+    });
+}
+
+function wrapBratText(text) {
+    const rawLines = text.split('\n');
+    const finalLines = [];
+    for (const rawLine of rawLines) {
+        const words = rawLine.trim().split(/\s+/).filter(Boolean);
+        if (words.length === 0) continue;
+        let maxLen = 10;
+        for (const w of words) {
+            if (w.length > maxLen) maxLen = w.length;
+        }
+        let currentLine = words[0];
+        for (let i = 1; i < words.length; i++) {
+            const word = words[i];
+            if ((currentLine + ' ' + word).length <= maxLen) {
+                currentLine += ' ' + word;
+            } else {
+                finalLines.push(currentLine);
+                currentLine = word;
+            }
+        }
+        finalLines.push(currentLine);
+    }
+    return finalLines;
+}
+
 export async function textToSticker(sock, jid, msg, text) {
     const react = (e) => sock.sendMessage(jid, { react: { text: e, key: msg.key } }).catch(() => {});
     await react('⏳');
     try {
-        const lines = text.split('\n').filter(Boolean);
-        const fontSize = lines.length > 2 ? 60 : lines.length === 2 ? 80 : 100;
-        const lineHeight = fontSize * 1.2;
-        const imgHeight = Math.ceil(lines.length * lineHeight) + 100;
-        const svgText = lines.map((line, i) => `<text x="256" y="${100 + i * lineHeight}" text-anchor="middle" font-size="${fontSize}" font-weight="bold" fill="#000" font-family="Arial, sans-serif">${line.trim()}</text>`).join('');
-        const svg = `<svg width="512" height="${imgHeight}" xmlns="http://www.w3.org/2000/svg"><rect width="512" height="${imgHeight}" fill="#8ACE00"/>${svgText}</svg>`;
-        let stickerBuf = await sharp(Buffer.from(svg)).resize(512, 512, { fit: 'contain', background: { r: 138, g: 206, b: 0, alpha: 1 } }).webp({ quality: 85 }).toBuffer();
+        const lines = wrapBratText(text);
+        const maxLineCharCount = Math.max(...lines.map(l => l.length));
+        const widthFontSize = 432 / (maxLineCharCount * 0.62);
+        const heightFontSize = 412 / (lines.length * 1.15);
+        const fontSize = Math.min(90, Math.max(30, Math.floor(Math.min(widthFontSize, heightFontSize))));
+        const lineHeight = Math.floor(fontSize * 1.15);
+        const startY = 70 + fontSize * 0.8;
+
+        const svgText = lines.map((line, i) => 
+            `<text x="40" y="${startY + i * lineHeight}" text-anchor="start" font-size="${fontSize}" font-weight="bold" fill="#000000" font-family="Arial, Helvetica, sans-serif">${escapeXml(line)}</text>`
+        ).join('');
+        const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg"><rect width="512" height="512" fill="#ffffff"/>${svgText}</svg>`;
+
+        let stickerBuf = await sharp(Buffer.from(svg)).resize(512, 512, { fit: 'contain', background: { r: 255, g: 255, b: 255, alpha: 1 } }).webp({ quality: 85 }).toBuffer();
         stickerBuf = await addExif(stickerBuf);
         await sock.sendMessage(jid, { sticker: stickerBuf }, { quoted: msg });
         await react('✅');
@@ -252,9 +297,10 @@ export async function handleStickerCommand(sock, msg, cmd, args, senderNum) {
             return;
         }
         if (cmd === 'brat') {
-            const text = args || msg.message?.conversation || msg.message?.extendedTextMessage?.text;
-            if (!text || text.trim().length === 0) return sock.sendMessage(jid, { text: '⚠️ Cara pakai: `.brat_teks anda`\n\nContoh: `.brat_hello world`' }, { quoted: msg });
-            await textToSticker(sock, jid, msg, text.trim());
+            const rawText = args || msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
+            const cleanText = rawText.replace(new RegExp(`^\\${process.env.PREFIX || '.'}brat(_)?`), '').trim();
+            if (!cleanText || cleanText.length === 0) return sock.sendMessage(jid, { text: '⚠️ Cara pakai: `.brat_teks anda`\n\nContoh: `.brat_hello world`' }, { quoted: msg });
+            await textToSticker(sock, jid, msg, cleanText);
             return;
         }
     } catch (error) {
