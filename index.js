@@ -3,6 +3,8 @@
 // 2. Bot memproses perintah dari akun bot sendiri (fromMe) sebagai admin.
 // 3. Pengirim bertipe @lid diterjemahkan ke nomor telepon lewat participantAlt / lidMapping Baileys.
 // 4. Saldo dihitung dari pokok (unit x KAS_PER_HARI); kode unik hanya penanda pembayaran.
+// 6. Rate limit per anggota per perintah (RATE_LIMIT_DETIK, default 30 dtk), tersimpan di DB, admin dikecualikan.
+// 7. .qris[no] dan .cek[no] hanya untuk pemilik nomor anggota tsb atau admin.
 // 5. Kolom grup.ditambuh_at (typo lama) dipertahankan supaya kas.db lama tetap kompatibel.
 // 6. Rate limit 30 detik per perintah per anggota (admin exempt), persistent di database.
 // 7. Perintah .qris dan .cek hanya boleh dijalankan pemilik nomor anggota atau admin.
@@ -15,7 +17,7 @@ import cron from 'node-cron';
 import QRCode from 'qrcode';
 import Database from 'better-sqlite3';
 import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore, Browsers, normalizeMessageContent } from '@whiskeysockets/baileys';
-import { handleStickerCommand } from './features/sticker.js';
+import { handleStickerCommand, findMedia } from './features/sticker.js';
 
 const SELFTEST = process.argv.includes('--selftest');
 
@@ -74,12 +76,12 @@ if (SELFTEST) {
     Object.assign(process.env, {
         BOT_NUMBER: '6281000000009', PAIRING_CODE: 'BOTKASTI', ADMIN: '6281000000001,6281000000002', PREFIX: '.', TZ: 'Asia/Jakarta',
         JUMLAH_ANGGOTA: '3', TARGET_PER_ORANG: '250000', KAS_PER_HARI: '10000', START_DATE: hariIni, HARI_KAS: '0,1,2,3,4,5,6',
-        QRIS_EXPIRE_JAM: '24', QRIS_STRING: body + crc16(body), BACKUP_OTOMATIS: 'false',
+        QRIS_EXPIRE_JAM: '24', RATE_LIMIT_DETIK: '0', QRIS_STRING: body + crc16(body), BACKUP_OTOMATIS: 'false',
         ANGGOTA_1: 'Budi|6281111111111', ANGGOTA_2: 'Sari|6282222222222', ANGGOTA_3: 'Iwan|6283333333333'
     });
 }
 
-const { BOT_NUMBER, PAIRING_CODE, ADMIN, PREFIX = '.', TZ = 'Asia/Jakarta', JUMLAH_ANGGOTA, TARGET_PER_ORANG, KAS_PER_HARI, START_DATE, HARI_KAS, QRIS_EXPIRE_JAM = '24', QRIS_STRING: QRIS_RAW, REMINDER_CRON, BACKUP_OTOMATIS } = process.env;
+const { BOT_NUMBER, PAIRING_CODE, ADMIN, PREFIX = '.', TZ = 'Asia/Jakarta', JUMLAH_ANGGOTA, TARGET_PER_ORANG, KAS_PER_HARI, START_DATE, HARI_KAS, QRIS_EXPIRE_JAM = '24', QRIS_STRING: QRIS_RAW, REMINDER_CRON, BACKUP_OTOMATIS, RATE_LIMIT_DETIK = '30' } = process.env;
 
 const logger = pino({ level: 'silent' });
 const fatal = (msg) => { console.error('❌ ' + msg); process.exit(1); };
@@ -89,6 +91,8 @@ if (!BOT_NUMBER || !PAIRING_CODE || !ADMIN || !JUMLAH_ANGGOTA || !TARGET_PER_ORA
 if (!/^[A-Za-z0-9]{8}$/.test(PAIRING_CODE)) fatal('PAIRING_CODE harus tepat 8 karakter huruf/angka');
 
 const QRIS_STRING = QRIS_RAW.trim();
+let RATE_LIMIT = Number(RATE_LIMIT_DETIK); // detik, 0 = nonaktif
+if (!Number.isFinite(RATE_LIMIT) || RATE_LIMIT < 0) fatal('RATE_LIMIT_DETIK harus angka >= 0');
 const KAS = Number(KAS_PER_HARI);
 const N_ANGGOTA = Number(JUMLAH_ANGGOTA);
 const TARGET = Number(TARGET_PER_ORANG);
@@ -115,7 +119,8 @@ db.exec(`CREATE TABLE IF NOT EXISTS anggota (no INTEGER PRIMARY KEY, progres INT
 CREATE TABLE IF NOT EXISTS transaksi (id INTEGER PRIMARY KEY AUTOINCREMENT, no INTEGER NOT NULL, dari INTEGER NOT NULL, ke INTEGER NOT NULL, pokok INTEGER NOT NULL, kode INTEGER NOT NULL, nominal INTEGER NOT NULL, metode TEXT NOT NULL, status TEXT NOT NULL, dibuat_at TEXT NOT NULL, expire_at TEXT, bukti_key TEXT, bukti_oleh TEXT, diproses_oleh TEXT, diproses_at TEXT, catatan TEXT);
 CREATE TABLE IF NOT EXISTS libur (tanggal TEXT PRIMARY KEY, oleh TEXT, dibuat_at TEXT);
 CREATE TABLE IF NOT EXISTS grup (jid TEXT PRIMARY KEY, ditambah_oleh TEXT, ditambuh_at TEXT);
-CREATE TABLE IF NOT EXISTS pengaturan (kunci TEXT PRIMARY KEY, nilai TEXT);`);
+CREATE TABLE IF NOT EXISTS pengaturan (kunci TEXT PRIMARY KEY, nilai TEXT);
+CREATE TABLE IF NOT EXISTS ratelimit (kunci TEXT PRIMARY KEY, sampai INTEGER NOT NULL, warned INTEGER NOT NULL DEFAULT 0);`);
 for (let i = 1; i <= N_ANGGOTA; i++) db.prepare(`INSERT OR IGNORE INTO anggota (no, progres) VALUES (?, 0)`).run(i);
 
 // ============================== UTIL ==============================
@@ -163,6 +168,20 @@ async function resolveSenderNumber(sock, m) {
     return numOf(lid);
 }
 
+function cekRateLimit(senderNum, cmd) {
+    if (RATE_LIMIT <= 0) return { blocked: false };
+    const kunci = senderNum + ':' + cmd;
+    const now = Date.now();
+    const row = db.prepare(`SELECT sampai, warned FROM ratelimit WHERE kunci = ?`).get(kunci);
+    if (row && row.sampai > now) {
+        const firstWarn = !row.warned;
+        if (firstWarn) db.prepare(`UPDATE ratelimit SET warned = 1 WHERE kunci = ?`).run(kunci);
+        return { blocked: true, sisa: Math.ceil((row.sampai - now) / 1000), firstWarn };
+    }
+    db.prepare(`INSERT OR REPLACE INTO ratelimit (kunci, sampai, warned) VALUES (?, ?, 0)`).run(kunci, now + RATE_LIMIT * 1000);
+    return { blocked: false };
+}
+
 function cariMenunggu(n1, quotedId) {
     if (quotedId) {
         const t = db.prepare(`SELECT * FROM transaksi WHERE status = 'menunggu_acc' AND catatan = ?`).get('notif:' + quotedId);
@@ -172,12 +191,12 @@ function cariMenunggu(n1, quotedId) {
         const t = db.prepare(`SELECT * FROM transaksi WHERE no = ? AND status = 'menunggu_acc' ORDER BY id DESC`).get(n1);
         return t ? { tx: t } : { list: [] };
     }
-    const all = db.prepare(`SELECT * FROM transaksi WHERE status = 'menunggu_acc' ORDER BY id`).all();
+    const all = db.prepare(`SELECT * FROM transaksi WHERE status = 'menunggu_acc' AND no <= ? ORDER BY id`).all(N_ANGGOTA);
     return all.length === 1 ? { tx: all[0] } : { list: all };
 }
 
 // ============================== PERINTAH ==============================
-const cooldowns = new Map();
+const KNOWN = ['menu', 'member', 'totalkas', 'kas', 'riwayat', 'qris', 'cek', 'acc', 'noacc', 'pending', 'progres', 'libur', 'grupadd', 'grupdel', 'grup', 'idgrup', 'backup', 'as', 'sa', 'stiker', 's', 'brat'];
 
 async function handleCommand(sock, m, text) {
     const chat = m.key.remoteJid;
@@ -188,8 +207,9 @@ async function handleCommand(sock, m, text) {
 
     let cmd, num1, num2, arg;
     let mt = body.match(/^(grupadd)\s*(\d[\d-]*@g\.us)$/i);
-    if (mt) { cmd = 'grupadd'; arg = mt[2]; } else {
-        mt = body.match(/^([a-zA-Z]+)\s*(\d+)?(?:_(\d+))?(?:\s+(.+))?$/);
+    const mb = body.match(/^(brat)[_\s]+([\s\S]+)$/i);
+    if (mt) { cmd = 'grupadd'; arg = mt[2]; } else if (mb) { cmd = 'brat'; arg = mb[2]; } else {
+        mt = body.match(/^([a-zA-Z]+)\s*(\d+)?(?:_(\d+))?(?:\s+([\s\S]+))?$/);
         if (!mt) return;
         [, cmd, num1, num2, arg] = mt;
     }
@@ -200,14 +220,19 @@ async function handleCommand(sock, m, text) {
     const isRegistered = !!db.prepare(`SELECT 1 FROM grup WHERE jid = ?`).get(chat);
     if (isGroup && !isRegistered && !(isAdmin && (cmd === 'grupadd' || cmd === 'idgrup'))) return;
     if (!isGroup && !isAdmin) return;
-    if (!isAdmin && !SELFTEST) {
-        if ((cooldowns.get(senderNum) || 0) > Date.now()) return;
-        cooldowns.set(senderNum, Date.now() + 2000);
-    }
-
     const reply = (txt, extra = {}) => sock.sendMessage(chat, { text: txt, ...extra }, { quoted: m });
     const adminOnly = ['acc', 'noacc', 'pending', 'progres', 'libur', 'grupadd', 'grupdel', 'grup', 'idgrup', 'backup'];
+    if (!KNOWN.includes(cmd)) return;
     if (adminOnly.includes(cmd) && !isAdmin) return reply('⚠️ Perintah ini khusus admin');
+    if (!isAdmin) {
+        const rl = cekRateLimit(senderNum, cmd);
+        if (rl.blocked) {
+            if (rl.firstWarn) await reply(`⏳ Tunggu ${rl.sisa} detik lagi sebelum memakai \`${PREFIX}${cmd}\` lagi.`);
+            return;
+        }
+    }
+    const bukanPemilik = (n) => !isAdmin && ANGGOTA[n].nomor !== senderNum;
+    const tolakPemilik = (n) => reply(`⚠️ Perintah ini hanya untuk pemilik nomor ${ANGGOTA[n].nama} (no ${n}) atau admin.\nNomor pengirim terbaca: ${senderNum || '-'}`);
 
     try {
         expireTx();
@@ -219,14 +244,14 @@ async function handleCommand(sock, m, text) {
                 return reply(menu);
             }
             case 'member': {
-                const rows = db.prepare(`SELECT * FROM anggota ORDER BY no ASC`).all();
+                const rows = db.prepare(`SELECT * FROM anggota WHERE no <= ? ORDER BY no ASC`).all(N_ANGGOTA);
                 const list = rows.map(r => `${r.progres >= TOTAL_UNIT ? '✓' : '○'} ${r.no}. ${ANGGOTA[r.no].nama} 『${r.progres}/${TOTAL_UNIT}』${r.progres >= TOTAL_UNIT ? ' ✦' : ''}`).join('\n');
                 return reply(`╔═══════════════════╗\n║  ✦ DAFTAR ANGGOTA ✦  ║\n╚═══════════════════╝\n\n${list}\n\n━━━━━━━━━━━━━━━━\n✧ Bot by VaaaStore ✧`);
             }
             case 'totalkas': {
-                const tp = db.prepare(`SELECT SUM(progres) AS tp FROM anggota`).get().tp || 0;
+                const tp = db.prepare(`SELECT SUM(progres) AS tp FROM anggota WHERE no <= ?`).get(N_ANGGOTA).tp || 0;
                 const terkumpul = tp * KAS, totalTarget = N_ANGGOTA * TARGET;
-                const lunas = db.prepare(`SELECT COUNT(*) AS c FROM anggota WHERE progres >= ?`).get(TOTAL_UNIT).c;
+                const lunas = db.prepare(`SELECT COUNT(*) AS c FROM anggota WHERE no <= ? AND progres >= ?`).get(N_ANGGOTA, TOTAL_UNIT).c;
                 return reply(`╔═══════════════════╗\n║    ✦ TOTAL KAS ✦    ║\n╚═══════════════════╝\n\n◆ Terkumpul: *${formatIDR(terkumpul)}*\n◆ Target: ${formatIDR(totalTarget)}\n◆ Progres: ${getProgressBar(terkumpul, totalTarget)}\n◆ Lunas: ${lunas}/${N_ANGGOTA} anggota\n\n━━━━━━━━━━━━━━━━\n✧ Bot by VaaaStore ✧`);
             }
             case 'kas': {
@@ -245,6 +270,7 @@ async function handleCommand(sock, m, text) {
             }
             case 'qris': {
                 if (!validNo(n1)) return reply(`❌ Nomor anggota tidak valid (1-${N_ANGGOTA})`);
+                if (bukanPemilik(n1)) return tolakPemilik(n1);
                 const a = db.prepare(`SELECT * FROM anggota WHERE no = ?`).get(n1);
                 if (a.progres >= TOTAL_UNIT) return reply('✦ Sudah lunas! 🎉');
                 let uPay = n2 || Math.max(1, getUnitJatuhTempo() - a.progres);
@@ -264,6 +290,7 @@ async function handleCommand(sock, m, text) {
             }
             case 'cek': {
                 if (!validNo(n1)) return reply(`❌ Nomor anggota tidak valid (1-${N_ANGGOTA})`);
+                if (bukanPemilik(n1)) return tolakPemilik(n1);
                 const tx = db.prepare(`SELECT * FROM transaksi WHERE no = ? AND status IN ('pending', 'menunggu_acc') ORDER BY id DESC`).get(n1);
                 if (!tx) return reply(`⚠️ Belum ada QRIS aktif!\nKetik \`${PREFIX}qris${n1}\` dulu.`);
                 if (tx.status === 'menunggu_acc') return reply('◉ Bukti sudah diajukan\n⏳ Menunggu verifikasi admin...');
@@ -299,7 +326,7 @@ async function handleCommand(sock, m, text) {
                     db.prepare(`UPDATE anggota SET progres = ? WHERE no = ?`).run(tx.ke, tx.no);
                 })();
                 await reply(`╔═══════════════════╗\n║  ✓ PEMBAYARAN LUNAS ✓  ║\n╚═══════════════════╝\n\n◈ Anggota: *${ANGGOTA[tx.no].nama}* (no ${tx.no})\n◈ Nominal: *${formatIDR(tx.nominal)}*\n◈ Progres: 『${tx.ke}/${TOTAL_UNIT}』\n◈ Terkumpul: *${formatIDR(tx.ke * KAS)}*\n\n━━━━━━━━━━━━━━━━\n✧ Bot by VaaaStore ✧`);
-                const belum = db.prepare(`SELECT COUNT(*) AS c FROM anggota WHERE progres < ?`).get(TOTAL_UNIT).c;
+                const belum = db.prepare(`SELECT COUNT(*) AS c FROM anggota WHERE no <= ? AND progres < ?`).get(N_ANGGOTA, TOTAL_UNIT).c;
                 if (belum === 0 && !getSetting('lunas_semua')) {
                     setSetting('lunas_semua', '1');
                     await reply('╔═══════════════════╗\n║  ✦ SELAMAT! ✦  ║\n╚═══════════════════╝\n\n🎉 *KAS KELAS LUNAS SEMUA!* 🎉\n\n━━━━━━━━━━━━━━━━\n✧ Bot by VaaaStore ✧');
@@ -307,7 +334,7 @@ async function handleCommand(sock, m, text) {
                 return;
             }
             case 'pending': {
-                const p = db.prepare(`SELECT * FROM transaksi WHERE status IN ('pending', 'menunggu_acc') ORDER BY id`).all();
+                const p = db.prepare(`SELECT * FROM transaksi WHERE status IN ('pending', 'menunggu_acc') AND no <= ? ORDER BY id`).all(N_ANGGOTA);
                 if (!p.length) return reply('✓ Tidak ada transaksi pending');
                 const list = p.map(x => {
                     const icon = x.status === 'pending' ? '◷' : '◉';
@@ -340,7 +367,7 @@ async function handleCommand(sock, m, text) {
                 }
                 db.prepare(`INSERT OR IGNORE INTO libur (tanggal, oleh, dibuat_at) VALUES (?, ?, ?)`).run(tgl, senderNum, nowStr());
                 const jt = getUnitJatuhTempo();
-                const tg = db.prepare(`SELECT * FROM anggota`).all().filter(x => x.progres < jt);
+                const tg = db.prepare(`SELECT * FROM anggota WHERE no <= ?`).all(N_ANGGOTA).filter(x => x.progres < jt);
                 let t = `╔═══════════════════╗\n║  ✦ HARI LIBUR ✦  ║\n╚═══════════════════╝\n\n✓ Tanggal: ${tgl}\n✓ Kas hari itu dikosongkan`;
                 if (tg.length) t += `\n\n━━ Yang Masih Punya Tanggungan ━━\n\n` + tg.map(x => { const h = hitungNominal(x.progres, jt - x.progres); return `◆ @${ANGGOTA[x.no].nomor} ${ANGGOTA[x.no].nama}\n   ${formatIDR(h.nominal)}`; }).join('\n');
                 t += `\n\n━━━━━━━━━━━━━━━━\n✧ Bot by VaaaStore ✧`;
@@ -392,7 +419,7 @@ async function sendReminder(sock) {
     const today = getWIB().format('YYYY-MM-DD');
     if (getSetting('last_reminder') === today) return;
     const jt = getUnitJatuhTempo();
-    const tagih = db.prepare(`SELECT * FROM anggota ORDER BY no`).all().filter(a => a.progres < jt);
+    const tagih = db.prepare(`SELECT * FROM anggota WHERE no <= ? ORDER BY no`).all(N_ANGGOTA).filter(a => a.progres < jt);
     const grups = db.prepare(`SELECT jid FROM grup`).all();
     if (!tagih.length || !grups.length) return;
     const mens = [];
@@ -438,7 +465,7 @@ if (SELFTEST) {
         await handleCommand(sock, { key, message }, text);
         return outbox.map(o => o.content.text || o.content.caption || '[media]').join('\n');
     };
-    const ADM = '6281000000001@s.whatsapp.net', USR = '6281111111111@s.whatsapp.net';
+    const ADM = '6281000000001@s.whatsapp.net', USR = '6281111111111@s.whatsapp.net', USR2 = '6282222222222@s.whatsapp.net', USR3 = '6283333333333@s.whatsapp.net';
     const prog = (n) => db.prepare(`SELECT progres FROM anggota WHERE no = ?`).get(n).progres;
 
     assert((await kirim(USR, '.menu')) === '', 'Grup belum terdaftar: bot diam');
@@ -464,14 +491,14 @@ if (SELFTEST) {
     assert(prog(1) === 1, 'Progres anggota 1 jadi 1');
 
     // Bayar di muka + noacc + reply-based acc
-    assert((await kirim(USR, '.qris 2_3')).includes('Rp30.003'), '.qris 2_3 = Rp30.003');
-    await kirim(USR, '.cek2', { image: true });
+    assert((await kirim(USR2, '.qris 2_3')).includes('Rp30.003'), '.qris 2_3 = Rp30.003');
+    await kirim(USR2, '.cek2', { image: true });
     assert((await kirim(ADM, '.noacc2 foto buram')).includes('foto buram') && prog(2) === 0, '.noacc menolak + alasan');
-    await kirim(USR, '.qris2');
-    await kirim(USR, '.cek2', { image: true });
+    await kirim(USR2, '.qris2');
+    await kirim(USR2, '.cek2', { image: true });
     const notifId = db.prepare(`SELECT catatan FROM transaksi WHERE no = 2 AND status = 'menunggu_acc'`).get().catatan.replace('notif:', '');
-    await kirim(USR, '.qris3');
-    await kirim(USR, '.cek3', { image: true });
+    await kirim(USR3, '.qris3');
+    await kirim(USR3, '.cek3', { image: true });
     assert((await kirim(ADM, '.acc')).includes('Ada 2 bukti'), '.acc ambigu meminta nomor');
     assert((await kirim(ADM, '.acc', { quotedId: notifId })).includes('Sari'), '.acc via reply ke notifikasi bot');
     assert(prog(2) === 1 && prog(3) === 0, 'Hanya anggota 2 yang ter-ACC');
@@ -494,6 +521,43 @@ if (SELFTEST) {
     assert((await kirim(ADM, '.libur 2026-13-45')).includes('Format tanggal'), '.libur tanggal tidak valid');
     assert((await kirim(ADM, `.grupadd120363111111111111@g.us`)).includes('120363111111111111@g.us'), '.grupadd[id] tanpa spasi');
     assert((await kirim(ADM, '.idgrup')).includes(G), '.idgrup');
+
+    // Validasi pemilik
+    assert((await kirim(USR, '.qris2')).includes('hanya untuk pemilik'), '.qris anggota lain ditolak untuk non-pemilik');
+    assert((await kirim(USR, '.cek2', { image: true })).includes('hanya untuk pemilik'), '.cek anggota lain ditolak untuk non-pemilik');
+    assert(db.prepare(`SELECT COUNT(*) AS c FROM transaksi WHERE no = 2 AND status = 'pending'`).get().c === 0, 'Penolakan pemilik tidak membuat transaksi');
+    assert((await kirim('1234567890@lid', '.qris1', { alt: USR })).includes('Rp'), 'Pemilik bertipe @lid (via participantAlt) boleh .qris');
+    assert((await kirim(ADM, '.qris2')).includes('Rp'), 'Admin boleh .qris untuk anggota lain');
+    db.prepare(`UPDATE transaksi SET status = 'batal' WHERE status = 'pending'`).run();
+
+    // Rate limit
+    RATE_LIMIT = 30;
+    assert((await kirim(USR, '.totalkas')).includes('TOTAL KAS'), 'Rate limit: pemakaian pertama lolos');
+    assert((await kirim(USR, '.totalkas')).includes('Tunggu'), 'Rate limit: pemakaian kedua diberi peringatan');
+    assert((await kirim(USR, '.totalkas')) === '', 'Rate limit: pemakaian ketiga diabaikan tanpa spam balasan');
+    assert((await kirim(USR, '.member')).includes('DAFTAR ANGGOTA'), 'Rate limit: per perintah (perintah lain tidak terblokir)');
+    assert((await kirim(USR2, '.totalkas')).includes('TOTAL KAS'), 'Rate limit: per anggota (anggota lain tidak terblokir)');
+    assert((await kirim(ADM, '.totalkas')).includes('TOTAL KAS') && (await kirim(ADM, '.totalkas')).includes('TOTAL KAS'), 'Rate limit: admin dikecualikan');
+    db.prepare(`UPDATE ratelimit SET sampai = 0`).run();
+    assert((await kirim(USR, '.totalkas')).includes('TOTAL KAS'), 'Rate limit: lolos lagi setelah jeda berakhir');
+    RATE_LIMIT = 0;
+
+    // Baris anggota sisa di DB di luar JUMLAH_ANGGOTA
+    db.prepare(`INSERT OR IGNORE INTO anggota (no, progres) VALUES (13, 7)`).run();
+    assert(!(await kirim(USR, '.member')).includes('13.') && (await kirim(USR, '.totalkas')).includes('Rp40.000'), 'Baris anggota sisa di DB tidak bikin crash / tidak ikut dihitung');
+    db.prepare(`DELETE FROM anggota WHERE no = 13`).run();
+
+    // Stiker
+    await kirim(USR, '.brat_halo & dunia <3 "ok"');
+    assert(outbox.some(o => o.content.sticker), '.brat_teks (dengan & < " ) menghasilkan stiker');
+    await kirim(USR, '.brat satu dua tiga empat lima enam tujuh delapan sembilan sepuluh sebelas duabelas tigabelas empatbelas');
+    assert(outbox.some(o => o.content.sticker), '.brat teks panjang di-wrap, tetap jadi stiker');
+    await kirim(USR, '.brat');
+    assert(outbox.some(o => (o.content.text || '').includes('Cara pakai')) && !outbox.some(o => o.content.sticker), '.brat tanpa teks menampilkan cara pakai');
+    assert(findMedia({ message: { extendedTextMessage: { text: '.stiker', contextInfo: { quotedMessage: { imageMessage: { mimetype: 'image/jpeg' } } } } } }, ['imageMessage'])?.type === 'image', 'findMedia menemukan gambar yang di-reply');
+    assert(findMedia({ message: { imageMessage: { caption: '.stiker' } } }, ['imageMessage'])?.type === 'image', 'findMedia menemukan gambar langsung');
+    assert(findMedia({ message: { extendedTextMessage: { text: '.as', contextInfo: { quotedMessage: { audioMessage: {} } } } } }, ['audioMessage'])?.type === 'audio', 'findMedia menemukan audio yang di-reply');
+    assert(findMedia({ message: { conversation: '.stiker' } }, ['imageMessage']) === null, 'findMedia mengembalikan null bila tidak ada media');
 
     // Pengingat
     await kirim(ADM, '.progres0_1');
@@ -597,6 +661,6 @@ cron.schedule('0 */6 * * *', async () => {
     } catch (e) { console.error('Cleanup auth error:', e.message); }
 }, { timezone: TZ });
 
-setInterval(expireTx, 10 * 60 * 1000);
+setInterval(() => { expireTx(); db.prepare(`DELETE FROM ratelimit WHERE sampai < ?`).run(Date.now()); }, 10 * 60 * 1000);
 
 startBot().catch(e => { console.error(e); process.exit(1); });

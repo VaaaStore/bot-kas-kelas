@@ -5,9 +5,10 @@
 //  .stiker - Gambar/Video → Stiker biasa
 //  .brat_[teks] - Teks → Stiker (style brat)
 // ═══════════════════════════════════════════
-import { proto, prepareWAMessageMedia, downloadContentFromMessage } from '@whiskeysockets/baileys';
+import { proto, prepareWAMessageMedia, downloadContentFromMessage, normalizeMessageContent } from '@whiskeysockets/baileys';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -26,13 +27,18 @@ const STICKER_CONFIG = {
     maxAudioDuration: 25,
 };
 
-// Deteksi FFmpeg path (Windows winget install atau system PATH)
-const FFMPEG_PATH = process.platform === 'win32' 
-    ? 'C:\\Users\\acer\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.1-full_build\\bin\\ffmpeg.exe'
-    : 'ffmpeg';
-const FFPROBE_PATH = process.platform === 'win32'
-    ? 'C:\\Users\\acer\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.1-full_build\\bin\\ffprobe.exe'
-    : 'ffprobe';
+// Lokasi FFmpeg: FFMPEG_PATH / FFPROBE_PATH di .env > lokasi winget (jika ada) > PATH sistem
+const WINGET_BIN = 'C:\\Users\\acer\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.1-full_build\\bin\\';
+const pilihBin = (envVal, nama) => {
+    if (envVal) return envVal;
+    if (process.platform === 'win32' && existsSync(WINGET_BIN + nama + '.exe')) return WINGET_BIN + nama + '.exe';
+    return nama;
+};
+const FFMPEG_PATH = pilihBin(process.env.FFMPEG_PATH, 'ffmpeg');
+const FFPROBE_PATH = pilihBin(process.env.FFPROBE_PATH, 'ffprobe');
+
+const MAX_MEDIA_BYTES = 15 * 1024 * 1024; // batas unduhan media (15 MB)
+const SESSION_TTL = 5 * 60 * 1000;
 
 // ponytail: tanpa validation mendalam, upgrade: tambah rate limit per user
 
@@ -110,8 +116,8 @@ async function videoToAnimatedWebp(videoBuf) {
     const outPath = path.join(os.tmpdir(), `vstk_${tmpId}.webp`);
     try {
         await fs.writeFile(inPath, videoBuf);
-        // Optimize video sticker: downscale to 256x256, reduce framerate to 15fps, CRF 30 for small file size (< 300KB)
-        await execFileAsync(FFMPEG_PATH, ['-y', '-i', inPath, '-vf', 'fps=15,scale=256:256:force_original_aspect_ratio=decrease,pad=256:256:(ow-iw)/2:(oh-ih)/2:color=0x00000000', '-t', '5', '-loop', '0', '-preset', 'default', '-an', outPath]);
+        // Optimize video sticker: crop center 256x256, reduce framerate to 15fps
+        await execFileAsync(FFMPEG_PATH, ['-y', '-i', inPath, '-vf', 'fps=15,scale=256:256:force_original_aspect_ratio=increase,crop=256:256:(iw-ow)/2:(ih-oh)/2', '-t', '5', '-loop', '0', '-preset', 'default', '-an', outPath]);
         return await fs.readFile(outPath);
     } finally { await fs.unlink(inPath).catch(() => {}); await fs.unlink(outPath).catch(() => {}); }
 }
@@ -138,14 +144,33 @@ async function extractAudioFromVideo(videoBuf) {
     } finally { await fs.unlink(inPath).catch(() => {}); await fs.unlink(outPath).catch(() => {}); }
 }
 
-async function downloadMedia(msg) {
-    const rawMsg = msg.message || {};
-    const mediaObj = rawMsg.audioMessage || rawMsg.stickerMessage || rawMsg.imageMessage || rawMsg.documentMessage || rawMsg.videoMessage;
-    if (!mediaObj) return null;
-    const dlType = rawMsg.audioMessage ? 'audio' : rawMsg.stickerMessage ? 'sticker' : rawMsg.imageMessage ? 'image' : rawMsg.documentMessage ? 'document' : 'video';
-    const stream = await downloadContentFromMessage(mediaObj, dlType);
+const MEDIA_TYPES = [['audioMessage', 'audio'], ['stickerMessage', 'sticker'], ['imageMessage', 'image'], ['videoMessage', 'video'], ['documentMessage', 'document']];
+
+function quotedOf(content) {
+    const c = normalizeMessageContent(content);
+    const ctx = c?.extendedTextMessage?.contextInfo || c?.imageMessage?.contextInfo || c?.videoMessage?.contextInfo || c?.audioMessage?.contextInfo;
+    return ctx?.quotedMessage ? normalizeMessageContent(ctx.quotedMessage) : null;
+}
+function pickMedia(c, kinds) {
+    if (!c) return null;
+    for (const [key, type] of MEDIA_TYPES) if (kinds.includes(key) && c[key]) return { obj: c[key], type };
+    return null;
+}
+// Cari media di pesan itu sendiri; kalau tidak ada, cari di pesan yang di-reply.
+export function findMedia(msg, kinds) {
+    return pickMedia(normalizeMessageContent(msg.message), kinds) || pickMedia(quotedOf(msg.message), kinds);
+}
+async function downloadMedia(media) {
+    if (!media) return null;
+    if (Number(media.obj.fileLength || 0) > MAX_MEDIA_BYTES) throw new Error('FILE_TERLALU_BESAR');
+    const stream = await downloadContentFromMessage(media.obj, media.type);
     const chunks = [];
-    for await (const chunk of stream) chunks.push(chunk);
+    let total = 0;
+    for await (const chunk of stream) {
+        total += chunk.length;
+        if (total > MAX_MEDIA_BYTES) throw new Error('FILE_TERLALU_BESAR');
+        chunks.push(chunk);
+    }
     return Buffer.concat(chunks);
 }
 
@@ -195,49 +220,75 @@ function escapeXml(unsafe) {
     });
 }
 
-function wrapBratText(text) {
-    const rawLines = text.split('\n');
-    const finalLines = [];
-    for (const rawLine of rawLines) {
-        const words = rawLine.trim().split(/\s+/).filter(Boolean);
-        if (words.length === 0) continue;
-        let maxLen = 10;
-        for (const w of words) {
-            if (w.length > maxLen) maxLen = w.length;
+// ===== Stiker brat: latar putih, teks hitam, otomatis dienter / dikecilkan agar muat =====
+const BRAT_AREA_W = 432;   // lebar area teks (kanvas 512 - margin 40 kiri/kanan)
+const BRAT_AREA_H = 432;   // tinggi area teks
+const BRAT_FONT_SIZES = [120, 104, 92, 80, 72, 64, 56, 50, 44, 40, 36, 32, 28, 24];
+
+// Perkiraan lebar karakter (Arial Bold) dalam satuan "em", dengan sedikit cadangan agar tidak terpotong
+const NARROW_CHARS = new Set("iljtfI.,:;'!|()[]`".split(''));
+function charWidthEm(ch) {
+    if (ch === ' ') return 0.30;
+    if (NARROW_CHARS.has(ch)) return 0.32;
+    if (ch === 'm') return 0.95;
+    if (ch === 'w') return 0.82;
+    if (ch === 'M') return 0.98;
+    if (ch === 'W') return 1.02;
+    if (ch === '@' || ch === '%') return 1.0;
+    if (ch >= 'A' && ch <= 'Z') return 0.78;
+    if (ch >= '0' && ch <= '9') return 0.60;
+    if (ch.codePointAt(0) > 0x2000) return 1.1;   // emoji / simbol lebar
+    return 0.62;
+}
+const textWidth = (str, fs) => [...str].reduce((sum, ch) => sum + charWidthEm(ch), 0) * fs;
+
+// Bungkus satu paragraf menjadi beberapa baris selebar maxW; kata yang kepanjangan dipotong
+function wrapParagraph(par, fs, maxW) {
+    const lines = [];
+    let cur = '';
+    for (const kata of par.split(/\s+/).filter(Boolean)) {
+        let w = kata;
+        while (textWidth(w, fs) > maxW) {
+            if (cur) { lines.push(cur); cur = ''; }
+            let n = [...w].length;
+            while (n > 1 && textWidth([...w].slice(0, n).join(''), fs) > maxW) n--;
+            lines.push([...w].slice(0, n).join(''));
+            w = [...w].slice(n).join('');
         }
-        let currentLine = words[0];
-        for (let i = 1; i < words.length; i++) {
-            const word = words[i];
-            if ((currentLine + ' ' + word).length <= maxLen) {
-                currentLine += ' ' + word;
-            } else {
-                finalLines.push(currentLine);
-                currentLine = word;
-            }
-        }
-        finalLines.push(currentLine);
+        if (!w) continue;
+        if (!cur) cur = w;
+        else if (textWidth(cur + ' ' + w, fs) <= maxW) cur += ' ' + w;
+        else { lines.push(cur); cur = w; }
     }
-    return finalLines;
+    if (cur) lines.push(cur);
+    return lines;
+}
+
+// Pilih font terbesar yang membuat seluruh teks muat di kanvas
+function wrapBratText(text) {
+    const paragraf = text.split('\n').map(l => l.trim()).filter(Boolean);
+    let hasil = null;
+    for (const fs of BRAT_FONT_SIZES) {
+        const lines = paragraf.flatMap(p => wrapParagraph(p, fs, BRAT_AREA_W));
+        hasil = { fontSize: fs, lines };
+        if (lines.length * fs * 1.15 <= BRAT_AREA_H) return hasil;
+    }
+    const muat = Math.max(1, Math.floor(BRAT_AREA_H / (hasil.fontSize * 1.15)));
+    return { fontSize: hasil.fontSize, lines: hasil.lines.slice(0, muat) };
 }
 
 export async function textToSticker(sock, jid, msg, text) {
     const react = (e) => sock.sendMessage(jid, { react: { text: e, key: msg.key } }).catch(() => {});
     await react('⏳');
     try {
-        const lines = wrapBratText(text);
-        const maxLineCharCount = Math.max(...lines.map(l => l.length));
-        const widthFontSize = 432 / (maxLineCharCount * 0.62);
-        const heightFontSize = 412 / (lines.length * 1.15);
-        const fontSize = Math.min(90, Math.max(30, Math.floor(Math.min(widthFontSize, heightFontSize))));
+        const { fontSize, lines } = wrapBratText(text);
         const lineHeight = Math.floor(fontSize * 1.15);
-        const startY = 70 + fontSize * 0.8;
-
-        const svgText = lines.map((line, i) => 
+        const startY = 40 + fontSize * 0.82;
+        const svgText = lines.map((line, i) =>
             `<text x="40" y="${startY + i * lineHeight}" text-anchor="start" font-size="${fontSize}" font-weight="bold" fill="#000000" font-family="Arial, Helvetica, sans-serif">${escapeXml(line)}</text>`
         ).join('');
         const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg"><rect width="512" height="512" fill="#ffffff"/>${svgText}</svg>`;
-
-        let stickerBuf = await sharp(Buffer.from(svg)).resize(512, 512, { fit: 'contain', background: { r: 255, g: 255, b: 255, alpha: 1 } }).webp({ quality: 85 }).toBuffer();
+        let stickerBuf = await sharp(Buffer.from(svg)).flatten({ background: '#ffffff' }).webp({ quality: 90 }).toBuffer();
         stickerBuf = await addExif(stickerBuf);
         await sock.sendMessage(jid, { sticker: stickerBuf }, { quoted: msg });
         await react('✅');
@@ -247,64 +298,65 @@ export async function textToSticker(sock, jid, msg, text) {
 export async function handleStickerCommand(sock, msg, cmd, args, senderNum) {
     const jid = msg.key.remoteJid;
     const sessionKey = `${jid}|${senderNum}`;
+    const say = (text) => sock.sendMessage(jid, { text }, { quoted: msg });
+    const now = Date.now();
+    for (const [k, v] of audioSession) if (now - v.timestamp > SESSION_TTL) audioSession.delete(k);
     try {
         if (cmd === 'as') {
-            const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-            const currentMsg = msg.message;
-            const audioMsg = currentMsg?.audioMessage || quoted?.audioMessage;
-            const imgMsg = currentMsg?.imageMessage || currentMsg?.stickerMessage || currentMsg?.videoMessage || quoted?.imageMessage || quoted?.stickerMessage || quoted?.videoMessage;
-            if (audioMsg && !imgMsg) {
-                const audioBuf = await downloadMedia(msg);
+            const audio = findMedia(msg, ['audioMessage']);
+            const visual = findMedia(msg, ['imageMessage', 'stickerMessage', 'videoMessage']);
+            if (audio && !visual) {
+                const audioBuf = await downloadMedia(audio);
                 if (!audioBuf) throw new Error('Gagal download audio');
                 audioSession.set(sessionKey, { audioBuf, timestamp: Date.now() });
-                return sock.sendMessage(jid, { text: '✓ Audio disimpan!\nSekarang kirim gambar/video/stiker untuk dijadikan audio sticker 🔊' }, { quoted: msg });
+                return say('✓ Audio disimpan!\nSekarang kirim gambar/video/stiker dengan caption `.as` (atau reply-nya dengan `.as`) untuk dijadikan audio sticker 🔊');
             }
-            if (imgMsg && !audioMsg) {
+            if (visual && !audio) {
                 const session = audioSession.get(sessionKey);
-                if (!session || Date.now() - session.timestamp > 5 * 60 * 1000) return sock.sendMessage(jid, { text: '⚠️ Audio belum disimpan atau sudah kadaluarsa\nKirim audio dulu dengan `.as`' }, { quoted: msg });
-                const imgBuf = await downloadMedia(msg);
+                if (!session) return say('⚠️ Audio belum disimpan atau sudah kadaluarsa\nReply audio/voice note dengan `.as` dulu.');
+                const imgBuf = await downloadMedia(visual);
                 if (!imgBuf) throw new Error('Gagal download gambar');
                 await sendAudioSticker(sock, jid, msg, session.audioBuf, imgBuf);
                 audioSession.delete(sessionKey);
                 return;
             }
-            if (audioMsg && imgMsg) {
-                const audioBuf = await downloadMedia({ message: { audioMessage: audioMsg } });
-                const imgBuf = await downloadMedia(msg);
+            if (audio && visual) {
+                const [audioBuf, imgBuf] = await Promise.all([downloadMedia(audio), downloadMedia(visual)]);
                 if (!audioBuf || !imgBuf) throw new Error('Gagal download media');
                 await sendAudioSticker(sock, jid, msg, audioBuf, imgBuf);
                 return;
             }
-            return sock.sendMessage(jid, { text: '⚠️ Cara pakai:\n◆ `.as` + kirim audio → simpan\n◆ Kirim gambar → jadi stiker bersuara 🔊\n\nAtau reply gambar dengan `.as` + audio' }, { quoted: msg });
+            return say('⚠️ Cara pakai:\n◆ Reply audio/voice note dengan `.as` → audio disimpan\n◆ Kirim/reply gambar dengan `.as` → jadi stiker bersuara 🔊');
         }
         if (cmd === 'sa') {
-            const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-            const videoMsg = msg.message?.videoMessage || quoted?.videoMessage;
-            if (!videoMsg) return sock.sendMessage(jid, { text: '⚠️ Kirim video atau reply video dengan `.sa`' }, { quoted: msg });
-            const videoBuf = await downloadMedia(msg);
+            const video = findMedia(msg, ['videoMessage']);
+            if (!video) return say('⚠️ Kirim video atau reply video dengan `.sa`');
+            const videoBuf = await downloadMedia(video);
             if (!videoBuf) throw new Error('Gagal download video');
             const audioBuf = await extractAudioFromVideo(videoBuf);
             await sendAudioSticker(sock, jid, msg, audioBuf, videoBuf);
             return;
         }
         if (cmd === 'stiker' || cmd === 's') {
-            const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-            const mediaMsg = msg.message?.imageMessage || msg.message?.videoMessage || quoted?.imageMessage || quoted?.videoMessage;
-            if (!mediaMsg) return sock.sendMessage(jid, { text: '⚠️ Kirim gambar/video atau reply dengan `.stiker`' }, { quoted: msg });
-            const mediaBuf = await downloadMedia(msg);
+            const media = findMedia(msg, ['imageMessage', 'videoMessage']);
+            if (!media) return say('⚠️ Kirim gambar/video atau reply dengan `.stiker`');
+            const mediaBuf = await downloadMedia(media);
             if (!mediaBuf) throw new Error('Gagal download media');
             await sendNormalSticker(sock, jid, msg, mediaBuf);
             return;
         }
         if (cmd === 'brat') {
-            const rawText = args || msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
-            const cleanText = rawText.replace(new RegExp(`^\\${process.env.PREFIX || '.'}brat(_)?`), '').trim();
-            if (!cleanText || cleanText.length === 0) return sock.sendMessage(jid, { text: '⚠️ Cara pakai: `.brat_teks anda`\n\nContoh: `.brat_hello world`' }, { quoted: msg });
-            await textToSticker(sock, jid, msg, cleanText);
+            const text = (args || '').trim();
+            if (!text) return say('⚠️ Cara pakai: `.brat_teks anda`\n\nContoh: `.brat_hello world`');
+            if (text.length > 200) return say('⚠️ Teks terlalu panjang (maks 200 karakter)');
+            await textToSticker(sock, jid, msg, text);
             return;
         }
     } catch (error) {
         console.error('Error sticker command:', error);
-        await sock.sendMessage(jid, { text: '❌ Terjadi kesalahan saat membuat stiker' }, { quoted: msg });
+        const m = String(error?.message || '');
+        if (m === 'FILE_TERLALU_BESAR') return say(`⚠️ File terlalu besar (maks ${MAX_MEDIA_BYTES / 1024 / 1024} MB)`);
+        if (error?.code === 'ENOENT' && /ffmpeg|ffprobe/i.test(m)) return say('❌ FFmpeg tidak ditemukan. Pasang ffmpeg (masuk PATH) atau isi FFMPEG_PATH dan FFPROBE_PATH di .env');
+        await say('❌ Terjadi kesalahan saat membuat stiker');
     }
 }
